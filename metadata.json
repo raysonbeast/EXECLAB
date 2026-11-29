@@ -1,0 +1,6 @@
+{
+  "name": "ExecLab - High-Volume Algorithmic Execution Terminal",
+  "description": "Institutional-grade execution algorithm terminal for high-volume trading with TWAP, VWAP, POV, Almgren-Chriss optimal execution, Level 2 depth, TCA slippage analytics, and risk controls.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
