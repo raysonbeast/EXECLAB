@@ -10,7 +10,9 @@ import time
 from dataclasses import dataclass, field, asdict
 from typing import Dict, List, Optional, Tuple, Any
 
-ACCOUNT_FILE = os.path.join(os.path.dirname(__file__), 'paper_account.json')
+ACCOUNT_FILE = os.environ.get('EXECLAB_PAPER_ACCOUNT_FILE') or os.path.join(
+    os.path.dirname(__file__), 'paper_account.json'
+)
 
 @dataclass
 class PaperPosition:

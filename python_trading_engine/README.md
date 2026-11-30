@@ -10,8 +10,8 @@ Production-grade Python 3 implementation of the institutional execution engine w
 - **Dynamic POV (Percentage of Volume)**: $\text{AlgoVolume} = \text{MarketVolume} \times \frac{\text{POV}}{1 - \text{POV}}$.
 - **Circuit Breaker Master Bypass**: Setting `circuit_breakers_enabled = False` bypasses spread blowout checks, slippage limits, and collar price bounds completely.
 - **Micro-Price & Order Book**: Weights order book depths: $P_{\text{micro}} = \frac{P_{\text{bid}} S_{\text{ask}} + P_{\text{ask}} S_{\text{bid}}}{S_{\text{bid}} + S_{\text{ask}}}$.
-- **Persistent Paper Account**: Saves to `paper_account.json`, tracking cash balance, weighted average cost basis, open inventory, and realized P&L.
-- **Real-Time Market Data**: Zero-dependency live quote connector for NYSE, NASDAQ, S&P 500, ETFs, and Crypto via Yahoo Finance.
+- **Persistent Paper Account**: Saves to `paper_account.json` (configurable via `EXECLAB_PAPER_ACCOUNT_FILE`), tracking cash balance, weighted average cost basis, open inventory, and realized P&L.
+- **Real-Time Market Data**: Zero-dependency live quote connector for NYSE, NASDAQ, S&P 500, ETFs, and Crypto via configurable `MARKET_DATA_API_BASE_URL` and `MARKET_DATA_ALLOWED_HOSTS`.
 
 ## Quick Start
 ```bash

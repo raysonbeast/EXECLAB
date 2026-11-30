@@ -3,7 +3,10 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import 'dotenv/config';
 import express, { Request, Response } from 'express';
+import { execFile } from 'child_process';
+import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { createServer as createViteServer } from 'vite';
@@ -12,10 +15,47 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const app = express();
-const PORT = 3000;
+const PORT = Number(process.env.PORT) || 3000;
+const HOST = process.env.HOST || '0.0.0.0';
 const isProduction = process.env.NODE_ENV === 'production';
 
-app.use(express.json());
+const SYMBOL_REGEX = /^[A-Z0-9.\-=^]{1,20}$/;
+const ALLOWED_STRATEGIES = new Set(['twap', 'vwap', 'pov', 'almgren-chriss', 'iceberg', 'sniper']);
+
+const DEFAULT_MARKET_DATA_BASE_URL = 'https://query1.finance.yahoo.com';
+const ALLOWED_MARKET_DATA_HOSTS = new Set(
+  (process.env.MARKET_DATA_ALLOWED_HOSTS || 'query1.finance.yahoo.com,query2.finance.yahoo.com')
+    .split(',')
+    .map((h) => h.trim().toLowerCase())
+    .filter(Boolean)
+);
+
+function resolveMarketDataBaseUrl(): string {
+  const configured = (process.env.MARKET_DATA_API_BASE_URL || DEFAULT_MARKET_DATA_BASE_URL).trim();
+  try {
+    const parsed = new URL(configured);
+    if (parsed.protocol !== 'https:') {
+      throw new Error('Market data base URL must use HTTPS');
+    }
+    if (!ALLOWED_MARKET_DATA_HOSTS.has(parsed.hostname.toLowerCase())) {
+      throw new Error('Market data host is not in MARKET_DATA_ALLOWED_HOSTS');
+    }
+    return parsed.origin;
+  } catch (err) {
+    console.warn('[Config] Invalid MARKET_DATA_API_BASE_URL, falling back to default:', (err as Error).message);
+    return DEFAULT_MARKET_DATA_BASE_URL;
+  }
+}
+
+function resolvePythonBinary(): string {
+  const configured = (process.env.PYTHON_BIN || 'python3').trim();
+  return /^[a-zA-Z0-9._/-]+$/.test(configured) ? configured : 'python3';
+}
+
+const MARKET_DATA_BASE_URL = resolveMarketDataBaseUrl();
+const PYTHON_BIN = resolvePythonBinary();
+
+app.use(express.json({ limit: '32kb' }));
 
 // In-memory quote cache (5-second TTL to avoid external rate limits)
 interface CachedQuote {
@@ -31,19 +71,28 @@ interface CachedQuote {
 
 const quoteCache = new Map<string, { data: CachedQuote; expires: number }>();
 
+function sanitizeSymbol(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const cleaned = raw.trim().toUpperCase();
+  return SYMBOL_REGEX.test(cleaned) ? cleaned : null;
+}
+
 async function fetchLiveQuote(symbol: string): Promise<CachedQuote | null> {
-  const cleanSymbol = symbol.trim().toUpperCase();
+  const cleanSymbol = sanitizeSymbol(symbol);
+  if (!cleanSymbol) return null;
+
   const cached = quoteCache.get(cleanSymbol);
   if (cached && Date.now() < cached.expires) {
     return cached.data;
   }
 
   try {
-    const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(cleanSymbol)}?interval=1d&range=1d`;
+    const url = `${MARKET_DATA_BASE_URL}/v8/finance/chart/${encodeURIComponent(cleanSymbol)}?interval=1d&range=1d`;
     const response = await fetch(url, {
       headers: {
-        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
-      }
+        'User-Agent': 'ExecLab-MarketData/1.0'
+      },
+      signal: AbortSignal.timeout(5000)
     });
 
     if (!response.ok) {
@@ -84,7 +133,11 @@ async function fetchLiveQuote(symbol: string): Promise<CachedQuote | null> {
 
 // GET /api/quote?symbol=NVDA
 app.get('/api/quote', async (req: Request, res: Response) => {
-  const symbol = (req.query.symbol as string) || 'NVDA';
+  const symbol = sanitizeSymbol(req.query.symbol ?? 'NVDA');
+  if (!symbol) {
+    return res.status(400).json({ error: 'Invalid ticker symbol format' });
+  }
+
   const quote = await fetchLiveQuote(symbol);
   if (!quote) {
     return res.status(502).json({ error: 'Failed to retrieve real-time quote', symbol });
@@ -94,8 +147,17 @@ app.get('/api/quote', async (req: Request, res: Response) => {
 
 // GET /api/quotes?symbols=AAPL,MSFT,NVDA,BTC-USD
 app.get('/api/quotes', async (req: Request, res: Response) => {
-  const symbolsParam = (req.query.symbols as string) || 'NVDA,AAPL,SPY';
-  const symbols = symbolsParam.split(',').map(s => s.trim().toUpperCase()).filter(Boolean);
+  const symbolsParam = typeof req.query.symbols === 'string' ? req.query.symbols : 'NVDA,AAPL,SPY';
+  const rawSymbols = symbolsParam.split(',').map((s) => s.trim().toUpperCase()).filter(Boolean);
+
+  if (rawSymbols.length > 25) {
+    return res.status(400).json({ error: 'Too many symbols requested (max 25)' });
+  }
+
+  const symbols = rawSymbols.filter((s) => SYMBOL_REGEX.test(s));
+  if (symbols.length === 0) {
+    return res.status(400).json({ error: 'No valid ticker symbols provided' });
+  }
 
   const results = await Promise.all(
     symbols.map(async (s) => {
@@ -109,17 +171,19 @@ app.get('/api/quotes', async (req: Request, res: Response) => {
 
 // GET /api/search?q=apple
 app.get('/api/search', async (req: Request, res: Response) => {
-  const query = (req.query.q as string || '').trim();
+  const rawQuery = typeof req.query.q === 'string' ? req.query.q : '';
+  const query = rawQuery.replace(/[\r\n\t]/g, ' ').trim().slice(0, 50);
   if (!query) {
     return res.json({ results: [] });
   }
 
   try {
-    const url = `https://query1.finance.yahoo.com/v1/finance/search?q=${encodeURIComponent(query)}&quotesCount=8&newsCount=0`;
+    const url = `${MARKET_DATA_BASE_URL}/v1/finance/search?q=${encodeURIComponent(query)}&quotesCount=8&newsCount=0`;
     const response = await fetch(url, {
       headers: {
-        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
-      }
+        'User-Agent': 'ExecLab-MarketData/1.0'
+      },
+      signal: AbortSignal.timeout(5000)
     });
 
     if (response.ok) {
@@ -144,22 +208,66 @@ app.get('/api/search', async (req: Request, res: Response) => {
 // Python Trading Engine Integration Endpoints
 // ==========================================
 
-import { execFile } from 'child_process';
-import fs from 'fs';
+function sanitizeExecutionPayload(body: any) {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    return { error: 'Invalid execution request body' };
+  }
+
+  const symbol = sanitizeSymbol(body.symbol ?? 'NVDA');
+  if (!symbol) {
+    return { error: 'Invalid symbol in execution request' };
+  }
+
+  const side = body.side === 'SELL' ? 'SELL' : 'BUY';
+  const strategy = typeof body.strategy === 'string' && ALLOWED_STRATEGIES.has(body.strategy)
+    ? body.strategy
+    : 'vwap';
+
+  const totalQuantity = Math.min(10_000_000, Math.max(1, Math.round(Number(body.totalQuantity) || 10000)));
+  const durationSeconds = Math.min(86400, Math.max(1, Math.round(Number(body.durationSeconds) || 60)));
+  const sliceIntervalSeconds = Math.min(3600, Math.max(1, Math.round(Number(body.sliceIntervalSeconds) || 5)));
+
+  let limitPrice: number | null = null;
+  if (body.limitPrice !== undefined && body.limitPrice !== null && body.limitPrice !== '') {
+    const parsedLimit = Number(body.limitPrice);
+    if (!Number.isFinite(parsedLimit) || parsedLimit <= 0) {
+      return { error: 'limitPrice must be a positive finite number' };
+    }
+    limitPrice = parsedLimit;
+  }
+
+  const circuitBreakersEnabled = body.circuitBreakersEnabled !== false;
+
+  return {
+    data: {
+      symbol,
+      side,
+      strategy,
+      totalQuantity,
+      durationSeconds,
+      sliceIntervalSeconds,
+      limitPrice,
+      circuitBreakersEnabled
+    }
+  };
+}
 
 // POST /api/python/execute - Runs Python algo engine with real Python 3 process
 app.post('/api/python/execute', async (req: Request, res: Response) => {
+  const validated = sanitizeExecutionPayload(req.body);
+  if ('error' in validated) {
+    return res.status(400).json({ error: validated.error });
+  }
+
   try {
-    const payload = JSON.stringify(req.body);
+    const payload = JSON.stringify(validated.data);
     const scriptPath = path.resolve(__dirname, 'python_trading_engine', 'main.py');
 
-    execFile('python3', [scriptPath, '--json-input', payload, '--json'], { timeout: 15000 }, (error, stdout, stderr) => {
+    execFile(PYTHON_BIN, [scriptPath, '--json-input', payload, '--json'], { timeout: 15000 }, (error, stdout, stderr) => {
       if (error) {
-        console.error('[PythonEngine] Error executing Python engine:', error, stderr);
+        console.error('[PythonEngine] Error executing Python engine:', error.message, stderr);
         return res.status(500).json({
-          error: error.message,
-          stderr,
-          stdout
+          error: 'Python execution engine failed to process the order'
         });
       }
 
@@ -167,27 +275,28 @@ app.post('/api/python/execute', async (req: Request, res: Response) => {
         const parsed = JSON.parse(stdout);
         return res.json({
           success: true,
-          engine: 'Python 3.10 Execution Engine',
+          engine: 'Python 3 Execution Engine',
           result: parsed,
           rawOutput: stdout
         });
-      } catch (e: any) {
+      } catch {
         return res.json({
           success: true,
-          engine: 'Python 3.10 Execution Engine',
+          engine: 'Python 3 Execution Engine',
           rawOutput: stdout
         });
       }
     });
   } catch (err: any) {
-    return res.status(500).json({ error: err.message });
+    console.error('[PythonEngine] Unexpected error:', err?.message || err);
+    return res.status(500).json({ error: 'Internal server error invoking Python engine' });
   }
 });
 
 // POST /api/python/test - Runs Python unit tests
 app.post('/api/python/test', async (_req: Request, res: Response) => {
   const testPath = path.resolve(__dirname, 'python_trading_engine', 'test_algo.py');
-  execFile('python3', [testPath], { timeout: 10000 }, (error, stdout, stderr) => {
+  execFile(PYTHON_BIN, [testPath], { timeout: 10000 }, (error, stdout, stderr) => {
     return res.json({
       success: !error,
       output: (stdout + '\n' + stderr).trim()
@@ -209,10 +318,10 @@ app.get('/api/python/code', async (_req: Request, res: Response) => {
     };
     return res.json({ files });
   } catch (err: any) {
-    return res.status(500).json({ error: err.message });
+    console.error('[PythonEngine] Failed to read engine source files:', err?.message || err);
+    return res.status(500).json({ error: 'Failed to load engine source files' });
   }
 });
-
 
 async function startServer() {
   if (isProduction) {
@@ -228,8 +337,8 @@ async function startServer() {
     app.use(vite.middlewares);
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
-    console.log(`ExecLab Server running on http://0.0.0.0:${PORT}`);
+  app.listen(PORT, HOST, () => {
+    console.log(`ExecLab Server listening on port ${PORT}`);
   });
 }
 

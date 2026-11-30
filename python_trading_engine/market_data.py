@@ -1,17 +1,39 @@
 """
 Real-Time Market Data Connector - Python Implementation
-Fetches live market tape quotes for NYSE, NASDAQ, S&P 500, ETFs, and Crypto using Yahoo Finance API.
+Fetches live market tape quotes for NYSE, NASDAQ, S&P 500, ETFs, and Crypto using configurable market data endpoint.
 Zero external dependencies (uses standard library urllib & json).
 """
 
 import json
-import urllib.request
-import urllib.parse
+import os
+import re
 import time
+import urllib.parse
+import urllib.request
 from typing import Optional, Dict, Any
 
 _quote_cache: Dict[str, Dict[str, Any]] = {}
 CACHE_TTL_SECONDS = 5.0
+_SYMBOL_PATTERN = re.compile(r'^[A-Z0-9.\-=^]{1,20}$')
+
+DEFAULT_MARKET_DATA_BASE_URL = 'https://query1.finance.yahoo.com'
+ALLOWED_HOSTS = {
+    h.strip().lower()
+    for h in os.environ.get('MARKET_DATA_ALLOWED_HOSTS', 'query1.finance.yahoo.com,query2.finance.yahoo.com').split(',')
+    if h.strip()
+}
+
+
+def _resolve_market_data_base_url() -> str:
+    configured = os.environ.get('MARKET_DATA_API_BASE_URL', DEFAULT_MARKET_DATA_BASE_URL).strip()
+    parsed = urllib.parse.urlparse(configured)
+    if parsed.scheme != 'https' or (parsed.hostname or '').lower() not in ALLOWED_HOSTS:
+        return DEFAULT_MARKET_DATA_BASE_URL
+    return f"{parsed.scheme}://{parsed.netloc}"
+
+
+MARKET_DATA_API_BASE_URL = _resolve_market_data_base_url()
+
 
 def fetch_live_quote(symbol: str) -> Optional[Dict[str, Any]]:
     """
@@ -19,6 +41,9 @@ def fetch_live_quote(symbol: str) -> Optional[Dict[str, Any]]:
     Caches for 5 seconds to comply with rate limits.
     """
     clean_symbol = symbol.strip().upper()
+    if not _SYMBOL_PATTERN.match(clean_symbol):
+        return None
+
     now = time.time()
 
     if clean_symbol in _quote_cache:
@@ -26,9 +51,9 @@ def fetch_live_quote(symbol: str) -> Optional[Dict[str, Any]]:
         if now < cached['expires']:
             return cached['data']
 
-    url = f"https://query1.finance.yahoo.com/v8/finance/chart/{urllib.parse.quote(clean_symbol)}?interval=1d&range=1d"
+    url = f"{MARKET_DATA_API_BASE_URL}/v8/finance/chart/{urllib.parse.quote(clean_symbol)}?interval=1d&range=1d"
     headers = {
-        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
+        'User-Agent': 'ExecLab-MarketData/1.0'
     }
 
     try:
@@ -65,7 +90,7 @@ def fetch_live_quote(symbol: str) -> Optional[Dict[str, Any]]:
                     'expires': now + CACHE_TTL_SECONDS
                 }
                 return quote
-    except Exception as e:
+    except Exception:
         # Fallback for offline / timeout
         pass
 

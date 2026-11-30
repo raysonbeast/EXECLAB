@@ -340,49 +340,266 @@ export function calculateAvellanedaStoikov(
   };
 }
 
+type FormulaToken =
+  | { type: 'number'; value: number }
+  | { type: 'ident'; value: string }
+  | { type: 'op'; value: string }
+  | { type: 'paren'; value: '(' | ')' }
+  | { type: 'comma' };
+
+const MATH_CONSTANTS: Record<string, number> = {
+  PI: Math.PI,
+  E: Math.E
+};
+
+const MATH_FUNCTIONS: Record<string, { minArgs: number; maxArgs: number; fn: (...args: number[]) => number }> = {
+  sqrt: { minArgs: 1, maxArgs: 1, fn: Math.sqrt },
+  pow: { minArgs: 2, maxArgs: 2, fn: Math.pow },
+  abs: { minArgs: 1, maxArgs: 1, fn: Math.abs },
+  log: { minArgs: 1, maxArgs: 1, fn: Math.log },
+  exp: { minArgs: 1, maxArgs: 1, fn: Math.exp },
+  min: { minArgs: 1, maxArgs: 16, fn: Math.min },
+  max: { minArgs: 1, maxArgs: 16, fn: Math.max },
+  sin: { minArgs: 1, maxArgs: 1, fn: Math.sin },
+  cos: { minArgs: 1, maxArgs: 1, fn: Math.cos },
+  round: { minArgs: 1, maxArgs: 1, fn: Math.round },
+  floor: { minArgs: 1, maxArgs: 1, fn: Math.floor },
+  ceil: { minArgs: 1, maxArgs: 1, fn: Math.ceil }
+};
+
+function tokenizeFormula(input: string): FormulaToken[] {
+  const tokens: FormulaToken[] = [];
+  let i = 0;
+
+  while (i < input.length) {
+    const ch = input[i];
+
+    if (/\s/.test(ch)) {
+      i++;
+      continue;
+    }
+
+    if (ch === '(' || ch === ')') {
+      tokens.push({ type: 'paren', value: ch });
+      i++;
+      continue;
+    }
+
+    if (ch === ',') {
+      tokens.push({ type: 'comma' });
+      i++;
+      continue;
+    }
+
+    if (ch === '*' && input[i + 1] === '*') {
+      tokens.push({ type: 'op', value: '**' });
+      i += 2;
+      continue;
+    }
+
+    if (ch === '+' || ch === '-' || ch === '*' || ch === '/' || ch === '%' || ch === '^') {
+      tokens.push({ type: 'op', value: ch });
+      i++;
+      continue;
+    }
+
+    if (/[0-9]/.test(ch) || (ch === '.' && /[0-9]/.test(input[i + 1] || ''))) {
+      const rest = input.slice(i);
+      const numMatch = rest.match(/^(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?/);
+      if (!numMatch) {
+        throw new Error(`Unauthorized token detected: ${ch}`);
+      }
+      const numVal = Number(numMatch[0]);
+      if (!Number.isFinite(numVal)) {
+        throw new Error(`Invalid numeric literal: ${numMatch[0]}`);
+      }
+      tokens.push({ type: 'number', value: numVal });
+      i += numMatch[0].length;
+      continue;
+    }
+
+    if (/[a-zA-Z_]/.test(ch)) {
+      const rest = input.slice(i);
+      const idMatch = rest.match(/^[a-zA-Z_][a-zA-Z0-9_]*/);
+      if (!idMatch) {
+        throw new Error(`Unauthorized token detected: ${ch}`);
+      }
+      tokens.push({ type: 'ident', value: idMatch[0] });
+      i += idMatch[0].length;
+      continue;
+    }
+
+    throw new Error(`Unauthorized token detected: ${ch}`);
+  }
+
+  return tokens;
+}
+
 /**
  * Custom Mathematical Formula Evaluator
- * Safely evaluates user-defined JavaScript mathematical expressions within a constrained sandbox.
- * Supports standard Math operations: sqrt, pow, abs, log, exp, min, max, sin, cos, floor, ceil.
+ * Safely parses and evaluates user-defined mathematical expressions using a strict
+ * recursive-descent parser (no dynamic code execution / eval / Function).
+ * Supports standard Math operations: sqrt, pow, abs, log, exp, min, max, sin, cos, round, floor, ceil.
  */
 export function evaluateCustomFormula(
   expression: string,
   variables: Record<string, number>
 ): { result: number; success: boolean; error?: string } {
   try {
-    // Sanitize expression - allow only valid math characters and identifiers
     const sanitized = expression.trim();
     if (!sanitized) {
       return { result: 0, success: false, error: 'Empty formula expression' };
     }
-
-    // Reject dangerous keywords to ensure security
-    const forbidden = [
-      'window', 'document', 'fetch', 'require', 'import', 'eval', 'Function', 
-      'global', 'process', 'console', ';', '{', '}', 'class', 'var', 'let', 'const'
-    ];
-    for (const token of forbidden) {
-      if (sanitized.includes(token)) {
-        return { result: 0, success: false, error: `Unauthorized token detected: ${token}` };
-      }
+    if (sanitized.length > 500) {
+      return { result: 0, success: false, error: 'Formula expression exceeds maximum length (500 chars)' };
     }
 
-    const varKeys = Object.keys(variables);
-    const varValues = Object.values(variables);
+    const tokens = tokenizeFormula(sanitized);
+    if (tokens.length === 0) {
+      return { result: 0, success: false, error: 'Empty formula expression' };
+    }
 
-    // Create isolated math scope with Math methods injected
-    const scopeKeys = [
-      ...varKeys,
-      'sqrt', 'pow', 'abs', 'log', 'exp', 'min', 'max', 'sin', 'cos', 'round', 'floor', 'ceil', 'PI', 'E'
-    ];
-    const scopeValues = [
-      ...varValues,
-      Math.sqrt, Math.pow, Math.abs, Math.log, Math.exp, Math.min, Math.max, Math.sin, Math.cos, Math.round, Math.floor, Math.ceil, Math.PI, Math.E
-    ];
+    let pos = 0;
 
-    // Evaluate in safe Function closure
-    const fn = new Function(...scopeKeys, `return (${sanitized});`);
-    const val = fn(...scopeValues);
+    const peek = (): FormulaToken | undefined => tokens[pos];
+    const consume = (): FormulaToken => tokens[pos++];
+
+    const parseExpression = (): number => parseAddSub();
+
+    const parseAddSub = (): number => {
+      let left = parseMulDiv();
+      while (true) {
+        const tok = peek();
+        if (tok?.type === 'op' && (tok.value === '+' || tok.value === '-')) {
+          consume();
+          const right = parseMulDiv();
+          left = tok.value === '+' ? left + right : left - right;
+        } else {
+          break;
+        }
+      }
+      return left;
+    };
+
+    const parseMulDiv = (): number => {
+      let left = parseUnary();
+      while (true) {
+        const tok = peek();
+        if (tok?.type === 'op' && (tok.value === '*' || tok.value === '/' || tok.value === '%')) {
+          consume();
+          const right = parseUnary();
+          if (tok.value === '*') left *= right;
+          else if (tok.value === '/') left /= right;
+          else left %= right;
+        } else {
+          break;
+        }
+      }
+      return left;
+    };
+
+    const parseUnary = (): number => {
+      const tok = peek();
+      if (tok?.type === 'op' && (tok.value === '+' || tok.value === '-')) {
+        consume();
+        const val = parseUnary();
+        return tok.value === '-' ? -val : val;
+      }
+      return parsePower();
+    };
+
+    const parsePower = (): number => {
+      const base = parsePrimary();
+      const tok = peek();
+      if (tok?.type === 'op' && (tok.value === '**' || tok.value === '^')) {
+        consume();
+        const exp = parseUnary();
+        return Math.pow(base, exp);
+      }
+      return base;
+    };
+
+    const parsePrimary = (): number => {
+      const tok = peek();
+      if (!tok) {
+        throw new Error('Unexpected end of formula expression');
+      }
+
+      if (tok.type === 'number') {
+        consume();
+        return tok.value;
+      }
+
+      if (tok.type === 'paren' && tok.value === '(') {
+        consume();
+        const val = parseExpression();
+        const closing = peek();
+        if (closing?.type !== 'paren' || closing.value !== ')') {
+          throw new Error('Missing closing parenthesis');
+        }
+        consume();
+        return val;
+      }
+
+      if (tok.type === 'ident') {
+        consume();
+        const nextTok = peek();
+
+        // Function call
+        if (nextTok?.type === 'paren' && nextTok.value === '(') {
+          const fnSpec = Object.prototype.hasOwnProperty.call(MATH_FUNCTIONS, tok.value)
+            ? MATH_FUNCTIONS[tok.value]
+            : undefined;
+          if (!fnSpec) {
+            throw new Error(`Unauthorized token detected: ${tok.value}`);
+          }
+          consume(); // '('
+          const args: number[] = [];
+          const maybeClose = peek();
+          if (maybeClose?.type !== 'paren' || maybeClose.value !== ')') {
+            while (true) {
+              args.push(parseExpression());
+              const sep = peek();
+              if (sep?.type === 'comma') {
+                consume();
+                continue;
+              }
+              break;
+            }
+          }
+          const closing = peek();
+          if (closing?.type !== 'paren' || closing.value !== ')') {
+            throw new Error(`Missing closing parenthesis in ${tok.value}()`);
+          }
+          consume();
+          if (args.length < fnSpec.minArgs || args.length > fnSpec.maxArgs) {
+            throw new Error(`Invalid argument count for ${tok.value}()`);
+          }
+          return fnSpec.fn(...args);
+        }
+
+        // Declared variable or constant
+        if (Object.prototype.hasOwnProperty.call(variables, tok.value)) {
+          const v = variables[tok.value];
+          if (typeof v !== 'number' || !Number.isFinite(v)) {
+            throw new Error(`Variable ${tok.value} is not a finite number`);
+          }
+          return v;
+        }
+        if (Object.prototype.hasOwnProperty.call(MATH_CONSTANTS, tok.value)) {
+          return MATH_CONSTANTS[tok.value];
+        }
+
+        throw new Error(`Unauthorized token detected: ${tok.value}`);
+      }
+
+      throw new Error(`Unexpected syntax near token`);
+    };
+
+    const val = parseExpression();
+    if (pos < tokens.length) {
+      throw new Error('Unexpected trailing tokens in formula expression');
+    }
 
     if (typeof val !== 'number' || Number.isNaN(val) || !Number.isFinite(val)) {
       return { result: 0, success: false, error: 'Evaluation did not return a valid finite number' };

@@ -1,8 +1,51 @@
+# Dependencies
 node_modules/
+
+# Build outputs
 build/
 dist/
 coverage/
-.DS_Store
-*.log
-.env*
+
+# Environment variables & secrets (keep .env.example committed)
+.env
+.env.*
 !.env.example
+
+# Keys, certificates & credential files
+*.pem
+*.key
+*.crt
+*.p12
+*credentials*.json
+*serviceAccount*.json
+*secret*.json
+
+# Local databases & runtime account state
+*.db
+*.sqlite
+*.sqlite3
+python_trading_engine/paper_account.json
+
+# Python bytecode & virtual environments
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.pytest_cache/
+
+# Compiled C++ binaries & objects
+cpp_trading_engine/algo_engine
+*.out
+*.exe
+*.o
+*.so
+*.dylib
+
+# Logs, OS & local tooling artifacts
+*.log
+.DS_Store
+.playwright-cli/
+.aistudio/
+.vscode/
+.idea/

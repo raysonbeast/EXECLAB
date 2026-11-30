@@ -343,12 +343,18 @@ test('calculateAvellanedaStoikov adjusts reservation price and quotes dynamicall
   assert.ok(shortInv.recommendedBidSize > shortInv.recommendedAskSize, 'Must quote larger bid to cover short');
 });
 
-test('evaluateCustomFormula executes valid expressions and sanitizes dangerous input', () => {
+test('evaluateCustomFormula executes valid expressions and blocks code/prototype injection', () => {
   const vars = {
+    midPrice: 140.05,
     bestBid: 140.00,
     bestAsk: 140.10,
     bidVol: 3000,
-    askVol: 1000
+    askVol: 1000,
+    inventory: 40,
+    gamma: 0.015,
+    volatility: 0.35,
+    timeRemaining: 0.75,
+    kappa: 1.5
   };
 
   // Micro-price formula evaluation
@@ -356,14 +362,30 @@ test('evaluateCustomFormula executes valid expressions and sanitizes dangerous i
   assert.equal(res.success, true);
   assert.equal(Number(res.result.toFixed(4)), 140.0750);
 
-  // Math helper function execution (sqrt)
-  const mathRes = evaluateCustomFormula('sqrt(bidVol) + 10', vars);
+  // Avellaneda-Stoikov reservation & half-spread with pow/log functions and unary minus
+  const asRes = evaluateCustomFormula('midPrice - (inventory * gamma * pow(volatility, 2) * timeRemaining)', vars);
+  assert.equal(asRes.success, true);
+  assert.ok(asRes.result < 140.05);
+
+  const halfSpread = evaluateCustomFormula('(gamma * pow(volatility, 2) * timeRemaining) / 2 + (1 / gamma) * log(1 + gamma / kappa)', vars);
+  assert.equal(halfSpread.success, true);
+  assert.ok(halfSpread.result > 0);
+
+  // Math helper function execution (sqrt, min, max, constants)
+  const mathRes = evaluateCustomFormula('sqrt(bidVol) + max(10, 5) * PI ** 0', vars);
   assert.equal(mathRes.success, true);
-  assert.ok(mathRes.result > 10);
+  assert.ok(mathRes.result > 64);
 
   // Unauthorized token detection
   const badRes = evaluateCustomFormula('window.location.href', vars);
   assert.equal(badRes.success, false);
   assert.ok(badRes.error?.includes('Unauthorized token'));
+
+  // Prototype/bracket constructor injection attempts must fail safely
+  const protoBypass = evaluateCustomFormula("(0)['constructor']['constructor']('return 42')()", vars);
+  assert.equal(protoBypass.success, false);
+
+  const thisBypass = evaluateCustomFormula('this.constructor', vars);
+  assert.equal(thisBypass.success, false);
 });
 
